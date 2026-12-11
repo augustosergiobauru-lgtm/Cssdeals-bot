@@ -90,6 +90,7 @@ async def collect(category, category_id, max_pages):
                     "previous => {const ids=Array.from(document.querySelectorAll('.mn-product-card a.image[href*=\"itemid=\"]')).map(a=>new URL(a.href).searchParams.get('itemid'));return ids.length>0 && JSON.stringify(ids)!==JSON.stringify(previous)}",
                     arg=previous, timeout=60000)
                 await page.wait_for_timeout(1500)
+            await upgrade.verify_free_items(browser, result.values(), matches)
         finally:
             await browser.close()
     return list(result.values())
@@ -135,5 +136,6 @@ if __name__ == '__main__':
     except Exception as error:
         print(f'Execução interrompida ({type(error).__name__}). Confira acesso ao catálogo, segredos e limites; nenhum token será exibido.')
         raise SystemExit(1)
+
 
 
