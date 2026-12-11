@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+import upgrade
 
 BASE = 'https://www.cssdeals.com'
 EXTRACT = """() => Array.from(document.querySelectorAll('.mn-product-card'))
@@ -56,19 +57,7 @@ def telegram(method, payload):
 
 
 def notify(item):
-    chat = os.environ.get('TELEGRAM_CHAT_ID')
-    if not chat:
-        raise RuntimeError('Configure TELEGRAM_CHAT_ID.')
-    text = (f"Novidade CSSDeals · {item['category']}\n{item['title']}\n"
-            f"Preço: {item['price']}\nTamanho anunciado: {item['sku']}\n{item['url']}")
-    # Texto e link sempre entregues; imagem é opcional para não perder alertas.
-    telegram('sendMessage', {'chat_id': chat, 'text': text[:4096]})
-    if item.get('image'):
-        try:
-            telegram('sendPhoto', {'chat_id': chat, 'photo': item['image']})
-        except RuntimeError:
-            print('Foto indisponível; aviso com link já entregue.')
-
+    return upgrade.notify(item, telegram)
 
 async def collect(category, category_id, max_pages):
     """Use os filtros reais da página; não envia requisições fora do navegador."""
@@ -143,27 +132,7 @@ async def collect(category, category_id, max_pages):
 
 
 def process(db, items, dry_run=False):
-    db.execute('CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)')
-    db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
-    initialized = db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone()
-    sent = 0
-    for item in items:
-        key = hashlib.sha256(f"{item['id']}|{item['sku']}".encode()).hexdigest()
-        if db.execute('SELECT 1 FROM seen WHERE key=?', (key,)).fetchone():
-            continue
-        if dry_run:
-            print(json.dumps(item, ensure_ascii=False))
-            continue
-        if initialized:
-            notify(item)
-            sent += 1
-        db.execute('INSERT INTO seen VALUES (?)', (key,))
-        db.commit()
-    if not dry_run:
-        db.execute("INSERT OR REPLACE INTO settings VALUES ('initialized','1')")
-        db.commit()
-    return sent, bool(initialized)
-
+    return upgrade.process(db, items, notify, dry_run)
 
 async def main():
     parser = argparse.ArgumentParser()
@@ -198,3 +167,4 @@ if __name__ == '__main__':
         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         print(f'Execução interrompida: {detail}. Credenciais omitidas.')
         raise SystemExit(1)
+
