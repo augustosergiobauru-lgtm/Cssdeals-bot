@@ -125,6 +125,7 @@ async def collect(category, category_id, max_pages):
                             item['category'] = category
                             result[item['id'] + '|' + item['sku']] = item
                 print(f'{category}: tamanho {size}, {pages} páginas, {total} anúncios', flush=True)
+            await upgrade.verify_free_items(browser, result.values(), matches)
         finally:
             await browser.close()
     print(f'{category}: {len(result)} correspondências em {time.monotonic()-started:.1f}s', flush=True)
@@ -172,5 +173,6 @@ if __name__ == '__main__':
         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         print(f'Execução interrompida: {detail}. Credenciais omitidas.')
         raise SystemExit(1)
+
 
 
