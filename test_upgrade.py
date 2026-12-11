@@ -22,3 +22,20 @@ class UpgradeTests(unittest.TestCase):
     def test_currency(self):
         self.assertIsNone(upgrade.money('$35'))
         self.assertIsNone(upgrade.money('3500 points'))
+
+
+    def test_owner_commands_and_persistence(self):
+        db=sqlite3.connect(':memory:')
+        def msg(i, uid, text):
+            return {'update_id':i,'message':{'chat':{'id':uid,'type':'private'},'from':{'id':uid},'text':text}}
+        send=Mock(side_effect=[[msg(1,12,'/cotacao 9'),msg(2,11,'/cotacao 1,05'),msg(3,11,'/cotacao NaN'),msg(4,11,'/config')],None,None,None,[]])
+        with patch.dict('os.environ',{'TELEGRAM_CHAT_ID':'11','CNY_BRL_RATE':'1.09'}):
+            upgrade.receive_commands(db,send)
+            self.assertEqual(str(upgrade.rate()),'1.05')
+            self.assertEqual(send.call_count,4)
+            self.assertEqual(send.call_args.args[1]['chat_id'],'11')
+            import os
+            os.environ['CNY_BRL_RATE']='1.09'
+            upgrade.receive_commands(db,send)
+            self.assertEqual(str(upgrade.rate()),'1.05')
+            self.assertEqual(send.call_args.args[1]['offset'],5)
