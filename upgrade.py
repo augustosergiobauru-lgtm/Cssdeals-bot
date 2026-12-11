@@ -19,13 +19,15 @@ def notify(item, telegram):
     chat = os.environ.get('TELEGRAM_CHAT_ID')
     if not chat:
         raise RuntimeError('Configure TELEGRAM_CHAT_ID.')
-    label = 'Queda de preço' if item.get('previous_price') else 'Novidade'
+    label = '🎁 PRODUTO GRÁTIS — ¥0' if item.get('free_verified') else ('Queda de preço' if item.get('previous_price') else 'Novidade')
     text = f"{label} CSSDeals · {item['category']}\n{item['title']}\nPreço: {item['price']}\nTamanho anunciado: {item['sku']}"
     p, r = money(item['price']), rate()
     if p is not None and r is not None:
         text += f"\nEstimativa: R$ {p*r:.2f} (sem frete/impostos)"
     if item.get('previous_price'):
         text += f"\nAnterior: ¥{item['previous_price']}"
+    if item.get('free_verified'):
+        text += '\nZero pontos exigidos; estoque indicado no site. Frete e impostos à parte.'
     url = item['url']
     if item.get('image') and len(text)+len(url)+1 <= 1024:
         try:
@@ -41,23 +43,30 @@ def process(db, items, notify, dry_run=False):
     db.execute('CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, amount TEXT)')
     initialized = bool(db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone())
     sent = 0
-    for item in items:
+    db.execute('CREATE TABLE IF NOT EXISTS free_seen (key TEXT PRIMARY KEY)')
+    for item in sorted(items, key=lambda x: not x.get('free_verified', False)):
         key = hashlib.sha256(f"{item['id']}|{item['sku']}".encode()).hexdigest()
         seen = db.execute('SELECT 1 FROM seen WHERE key=?',(key,)).fetchone()
         row = db.execute('SELECT amount FROM prices WHERE key=?',(key,)).fetchone()
         current = money(item.get('price',''))
         previous = Decimal(row[0]) if row else None
+        if current == 0 and not item.get('free_verified'):
+            continue
+        free = current == 0 and item.get('free_verified') is True
+        free_new = free and not db.execute('SELECT 1 FROM free_seen WHERE key=?',(key,)).fetchone()
         drop = previous is not None and current is not None and current < previous
         if dry_run:
-            if not seen or drop:
+            if not seen or drop or free_new:
                 print(item)
             continue
-        if initialized and (not seen or drop):
+        if free_new or (initialized and not free and (not seen or drop)):
             event = dict(item)
             if drop:
                 event['previous_price'] = str(previous)
             notify(event)
             sent += 1
+        if free_new:
+            db.execute('INSERT OR IGNORE INTO free_seen VALUES (?)',(key,))
         db.execute('INSERT OR IGNORE INTO seen VALUES (?)',(key,))
         if current is not None:
             db.execute('INSERT OR REPLACE INTO prices VALUES (?,?)',(key,str(current)))
@@ -116,3 +125,55 @@ def receive_commands(db, telegram):
         print(f'Consulta de comandos Telegram concluída ({len(updates)} atualizações).')
     except RuntimeError:
         print('Consulta de comandos indisponível; monitoramento continuará.')
+
+
+def confirm_free(detail, category, matches):
+    """Fail closed on missing price, stock, points or mismatched size."""
+    return (money(detail.get('price','')) == 0
+            and detail.get('points','') == '0'
+            and str(detail.get('stock','')).isdigit()
+            and int(detail['stock']) > 0
+            and detail.get('buy') is True
+            and matches(category, detail.get('size',''), detail.get('title','')))
+
+async def verify_free_items(browser, items, matches):
+    """Only revisit explicit zero-price candidates via the normal detail page."""
+    from urllib.parse import urlparse, parse_qs
+    candidates = [i for i in items if money(i.get('price','')) == 0]
+    if not candidates:
+        print('Grátis: nenhum candidato no catálogo filtrado.')
+        return
+    page = await browser.new_page()
+    verified = 0
+    try:
+        for item in candidates:
+            parsed = urlparse(item.get('url',''))
+            if (parsed.scheme != 'https' or parsed.hostname not in ('www.cssdeals.com','cssdeals.com')
+                or parsed.path != '/product-detail.html' or parse_qs(parsed.query).get('itemid') != [item['id']]):
+                continue
+            try:
+                response = await page.goto(item['url'],wait_until='domcontentloaded',timeout=30000)
+                if response and response.status >= 400:
+                    print('Grátis: consulta de detalhe recusada; verificação interrompida.')
+                    break
+                await page.locator('.single-pro-content .final-price').wait_for(state='visible', timeout=15000)
+                detail = await page.evaluate("""() => {
+                    const c=document.querySelector('.single-pro-content');
+                    const price=c?.querySelector('.final-price');
+                    const button=c?.querySelector('button.buynow');
+                    return {price:price?.firstChild?.textContent?.trim() || '',
+                        points:price?.querySelector('b i')?.innerText?.trim() || '',
+                        stock:c?.querySelector('.qty-input')?.getAttribute('data') || '',
+                        size:c?.querySelector('.mn-single-desc')?.innerText || '',
+                        title:c?.querySelector('.mn-single-title')?.innerText || '',
+                        buy:!!button && !button.disabled && button.getClientRects().length>0};
+                }""")
+                if confirm_free(detail,item['category'],matches):
+                    item['free_verified'] = True
+                    verified += 1
+            except Exception:
+                print('Grátis: detalhe não confirmado; candidato ignorado.')
+                break
+    finally:
+        await page.close()
+    print(f'Grátis: {len(candidates)} candidatos; {verified} confirmados pelo catálogo.')
