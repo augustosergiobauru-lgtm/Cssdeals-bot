@@ -39,3 +39,17 @@ class UpgradeTests(unittest.TestCase):
             upgrade.receive_commands(db,send)
             self.assertEqual(str(upgrade.rate()),'1.05')
             self.assertEqual(send.call_args.args[1]['offset'],5)
+
+
+    def test_free_verification_and_dedup(self):
+        from monitor import matches
+        d={'price':'¥0','points':'0','stock':'1','size':'46','title':'Sneakers','buy':True}
+        self.assertTrue(upgrade.confirm_free(d,'tenis',matches))
+        for bad in ({'stock':'0'},{'points':'10'},{'price':''},{'size':'43'},{'buy':False},{'points':''}):
+            self.assertFalse(upgrade.confirm_free(dict(d,**bad),'tenis',matches))
+        db=sqlite3.connect(':memory:')
+        send=Mock()
+        item={'id':'1','sku':'46','price':'¥0'}
+        self.assertEqual(upgrade.process(db,[item],send),(0,False))
+        self.assertEqual(upgrade.process(db,[dict(item,free_verified=True)],send),(1,True))
+        self.assertEqual(upgrade.process(db,[dict(item,free_verified=True)],send),(0,True))
