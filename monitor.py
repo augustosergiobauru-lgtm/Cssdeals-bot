@@ -111,6 +111,11 @@ async def main():
         return
     if not args.dry_run and not all(os.environ.get(k) for k in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')):
         raise RuntimeError('Configure os dois segredos Telegram antes de executar.')
+    if not args.dry_run:
+        state = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
+        state.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(state) as db:
+            upgrade.receive_commands(db, telegram)
     items = []
     for category, category_id in [('tenis', 11), ('camisetas', 14)]:
         items.extend(await collect(category, category_id, int(os.environ.get('MAX_PAGES', '100'))))
@@ -130,4 +135,5 @@ if __name__ == '__main__':
     except Exception as error:
         print(f'Execução interrompida ({type(error).__name__}). Confira acesso ao catálogo, segredos e limites; nenhum token será exibido.')
         raise SystemExit(1)
+
 
