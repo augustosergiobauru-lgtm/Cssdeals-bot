@@ -18,7 +18,14 @@ class UpgradeTests(unittest.TestCase):
         with patch.dict('os.environ',{'TELEGRAM_CHAT_ID':'test','CNY_BRL_RATE':'1.09'}):
             upgrade.notify(item,send)
         self.assertEqual(send.call_args.args[0],'sendMessage')
-        self.assertIn('38.15',send.call_args.args[1]['text'])
+        self.assertIn('32.11',send.call_args.args[1]['text'])
+    def test_conversion_180_yuan(self):
+        item={'category':'tenis','title':'Teste','price':'¥180','sku':'46','url':'https://example.com'}
+        send=Mock()
+        with patch.dict('os.environ',{'TELEGRAM_CHAT_ID':'test','CNY_BRL_RATE':'1.06'}):
+            upgrade.notify(item,send)
+        self.assertIn('R$ 169.81',send.call_args.args[1]['text'])
+
     def test_currency(self):
         self.assertIsNone(upgrade.money('$35'))
         self.assertIsNone(upgrade.money('3500 points'))
