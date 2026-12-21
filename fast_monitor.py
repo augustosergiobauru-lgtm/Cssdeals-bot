@@ -13,14 +13,14 @@ from pathlib import Path
 import upgrade
 
 BASE = 'https://www.cssdeals.com'
-EXTRACT = """() => Array.from(document.querySelectorAll('.mn-product-card'))
+EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
  .filter(c => c.querySelector('a[href*="itemid="]'))
  .map(c => {const a=c.querySelector('a[href*="itemid="]'); return {
  id: new URL(a.href).searchParams.get('itemid'), url:a.href,
  title:c.querySelector('h5')?.innerText || 'Produto',
  price:c.querySelector('.mn-price-new')?.innerText || '',
  sku:c.querySelector('.mn-sku')?.innerText || '',
- image:(() => {const img=c.querySelector('img.main-img'); if(!img)return ''; const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||''; const candidates=srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]).map(x=>({url:x[0],width:parseInt(x[1])||0})).sort((a,b)=>b.width-a.width); const original=img.getAttribute('data-original')||img.getAttribute('data-full')||img.getAttribute('data-zoom-image')||img.getAttribute('data-large')||candidates[0]?.url||img.currentSrc||img.src||''; try{return new URL(original,location.href).href}catch{return img.src||''} })()};})"""
+ image:(() => {const img=c.querySelector('img.main-img'); if(!img)return ''; const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||''; const candidates=srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]).map(x=>({url:x[0],width:parseInt(x[1])||0})).sort((a,b)=>b.width-a.width); const original=img.getAttribute('data-original')||img.getAttribute('data-full')||img.getAttribute('data-zoom-image')||img.getAttribute('data-large')||candidates[0]?.url||img.currentSrc||img.src||''; if(!original)return ''; try{return new URL(original,location.href).href}catch{return img.src||''} })()};})"""
 
 
 def matches(category, sku, title=''):
@@ -59,75 +59,72 @@ def telegram(method, payload):
 def notify(item):
     return upgrade.notify(item, telegram)
 
-async def collect(category, category_id, max_pages):
+async def collect(browser, category, category_id, max_pages):
     """Use os filtros reais da página; não envia requisições fora do navegador."""
     import time
-    from playwright.async_api import async_playwright
     started = time.monotonic()
     result = {}
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        try:
-            response = await page.goto(f'{BASE}/shop-left-sidebar.html?id={category_id}',
-                                       wait_until='domcontentloaded', timeout=60000)
-            if response and response.status >= 400:
-                raise RuntimeError(f'CSSDeals retornou HTTP {response.status}; consulta interrompida.')
-            await page.locator('.mn-product-card a[href*="itemid="]').first.wait_for(timeout=60000)
-            await page.locator('#size input[value]').first.wait_for(state='attached', timeout=30000)
-            available = await page.locator('#size input').evaluate_all('(nodes) => nodes.map(n => n.value)')
-            sizes = [value for value in available if matches(category, value)]
-            if not sizes:
-                raise RuntimeError(f'Nenhum filtro de tamanho compatível em {category}; revisão necessária.')
-            size_block = page.locator('.mn-sb-block-content').filter(has=page.locator('#size'))
-            arrow = size_block.locator('i')
-            if await arrow.count() and await arrow.get_attribute('data') == '1':
-                await arrow.click()
-            print(f'{category}: filtros {sizes}', flush=True)
+    page = await browser.new_page()
+    try:
+        response = await page.goto(f'{BASE}/shop-left-sidebar.html?id={category_id}',
+                                   wait_until='domcontentloaded', timeout=60000)
+        if response and response.status >= 400:
+            raise RuntimeError(f'CSSDeals retornou HTTP {response.status}; consulta interrompida.')
+        await page.locator('.mn-product-card a[href*="itemid="]').first.wait_for(timeout=60000)
+        await page.locator('#size input[value]').first.wait_for(state='attached', timeout=30000)
+        available = await page.locator('#size input').evaluate_all('(nodes) => nodes.map(n => n.value)')
+        sizes = [value for value in available if matches(category, value)]
+        if not sizes:
+            raise RuntimeError(f'Nenhum filtro de tamanho compatível em {category}; revisão necessária.')
+        size_block = page.locator('.mn-sb-block-content').filter(has=page.locator('#size'))
+        arrow = size_block.locator('i')
+        if await arrow.count() and await arrow.get_attribute('data') == '1':
+            await arrow.click()
+        print(f'{category}: filtros {sizes}', flush=True)
 
-            async def load_filter(action, size, number):
-                def relevant(r):
-                    parsed = urllib.parse.urlparse(r.url)
-                    query = urllib.parse.parse_qs(parsed.query)
-                    return (parsed.path == '/api/product' and
-                            query.get('categoryId') == [str(category_id)] and
-                            query.get('skuSize') == [size] and
-                            query.get('page') == [str(number)])
-                async with page.expect_response(relevant, timeout=60000) as pending:
-                    await action()
-                response = await pending.value
-                if response.status >= 400:
-                    raise RuntimeError(f'Filtro recusado pelo site: HTTP {response.status}.')
-                payload = await response.json()
-                data = payload.get('data')
-                if not isinstance(data, dict) or not isinstance(data.get('records'), list):
-                    raise RuntimeError('Resposta do filtro alterada; estado preservado.')
-                ids = [str(record['id']) for record in data['records']]
-                # A API pode responder antes de a página atualizar os cards.
-                await page.wait_for_function(
-                    "ids => {const current=Array.from(document.querySelectorAll('.mn-product-card a.image[href*=\"itemid=\"]')).map(a=>new URL(a.href).searchParams.get('itemid'));return JSON.stringify(current)===JSON.stringify(ids)}",
-                    arg=ids, timeout=30000)
-                return await page.evaluate(EXTRACT), int(data.get('total', len(ids)))
+        async def load_filter(action, size, number):
+            def relevant(r):
+                parsed = urllib.parse.urlparse(r.url)
+                query = urllib.parse.parse_qs(parsed.query)
+                return (parsed.path == '/api/product' and
+                        query.get('categoryId') == [str(category_id)] and
+                        query.get('skuSize') == [size] and
+                        query.get('page') == [str(number)])
+            async with page.expect_response(relevant, timeout=60000) as pending:
+                await action()
+            response = await pending.value
+            if response.status >= 400:
+                raise RuntimeError(f'Filtro recusado pelo site: HTTP {response.status}.')
+            payload = await response.json()
+            data = payload.get('data')
+            if not isinstance(data, dict) or not isinstance(data.get('records'), list):
+                raise RuntimeError('Resposta do filtro alterada; estado preservado.')
+            ids = [str(record['id']) for record in data['records']]
+            # A API pode responder antes de a página atualizar os cards.
+            await page.wait_for_function(
+                "ids => {const current=Array.from(document.querySelectorAll('.mn-product-card a.image[href*=\"itemid=\"]')).map(a=>new URL(a.href).searchParams.get('itemid'));return JSON.stringify(current)===JSON.stringify(ids)}",
+                arg=ids, timeout=30000)
+            return await page.evaluate(EXTRACT), int(data.get('total', len(ids)))
 
-            for size in sizes:
-                # Selector de valor obtido dos próprios controles públicos.
-                checkbox = page.locator(f'#size input[value={json.dumps(size)}]')
-                rows, total = await load_filter(checkbox.check, size, 1)
-                pages = max(1, (total + 19) // 20)
-                if pages > max_pages:
-                    raise RuntimeError('Limite de páginas filtradas atingido; estado preservado.')
-                for number in range(1, pages + 1):
-                    if number > 1:
-                        target = page.locator('#pagination a').filter(has_text=re.compile(f'^{number}$'))
-                        rows, _ = await load_filter(target.click, size, number)
-                    for item in rows:
-                        if matches(category, item['sku'], item['title']):
-                            item['category'] = category
-                            result[item['id'] + '|' + item['sku']] = item
-                print(f'{category}: tamanho {size}, {pages} páginas, {total} anúncios', flush=True)
-            await upgrade.verify_free_items(browser, result.values(), matches)
-        finally:
-            await browser.close()
+        for size in sizes:
+            # Selector de valor obtido dos próprios controles públicos.
+            checkbox = page.locator(f'#size input[value={json.dumps(size)}]')
+            rows, total = await load_filter(checkbox.check, size, 1)
+            pages = max(1, (total + 19) // 20)
+            if pages > max_pages:
+                raise RuntimeError('Limite de páginas filtradas atingido; estado preservado.')
+            for number in range(1, pages + 1):
+                if number > 1:
+                    target = page.locator('#pagination a').filter(has_text=re.compile(f'^{number}$'))
+                    rows, _ = await load_filter(target.click, size, number)
+                for item in rows:
+                    if matches(category, item['sku'], item['title']):
+                        item['category'] = category
+                        result[item['id'] + '|' + item['sku']] = item
+            print(f'{category}: tamanho {size}, {pages} páginas, {total} anúncios', flush=True)
+        await upgrade.verify_free_items(browser, result.values(), matches)
+    finally:
+        await page.close()
     print(f'{category}: {len(result)} correspondências em {time.monotonic()-started:.1f}s', flush=True)
     return list(result.values())
 
@@ -153,9 +150,7 @@ async def main():
         state.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(state) as db:
             upgrade.receive_commands(db, telegram)
-    items = []
-    for category, category_id in [('tenis', 11), ('camisetas', 14)]:
-        items.extend(await collect(category, category_id, int(os.environ.get('MAX_PAGES', '100'))))
+    items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
     path = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as db:
