@@ -74,3 +74,31 @@ python fast_monitor.py
 `--dry-run` não envia Telegram nem marca anúncios como vistos.
 `MAX_PAGES` (padrão 100) limita as páginas por filtro; a varredura completa usa esse limite por categoria.
 Os testes locais cobrem tamanhos, números fracionados, exclusões, base inicial, duplicados e reenvio após falha.
+
+
+## V6 — candidata em desenvolvimento
+
+- Extrator de imagens compartilhado entre consulta rápida e completa; usa somente URLs
+  publicadas no cartão, descarta placeholders e URLs inválidas, compara dimensões
+  informadas e preserva metadados de imagem original. Não transfere imagens adicionais
+  na coleta nem consegue confirmar a resolução de arquivos que o site não informa.
+- Telegram mantém a prévia com botão para abrir a URL original disponibilizada no
+  catálogo; a prévia pode ser comprimida.
+- Falha de categoria aproveita a outra categoria apenas se a base já estiver
+  inicializada. Recusa do site (403/429) interrompe a consulta; não há contorno.
+- Falha de envio não impede os demais avisos; o item não confirmado permanece elegível
+  se voltar a aparecer. As chaves antigas são preservadas e novos tamanhos equivalentes
+  (XXL/2XL etc.) são normalizados quando observados. Um aviso pode repetir se o processo
+  for interrompido entre o envio e a confirmação no SQLite.
+- Agendamento proposto: cron normal a cada cinco minutos, com varredura completa a cada
+  três horas, sem corrente recursiva ou runner esperando o próximo disparo. Não garante
+  a pontualidade do GitHub. Pausa de quinze minutos após falha, persistida no cache;
+  sem cobrança adicional prevista. O cache do GitHub continua sujeito a expiração,
+  portanto não é um armazenamento permanente.
+- Branch de desenvolvimento: modo manual `test` roda testes isolados sem envio ou
+  coleta real. A produção permanece na main até aprovação.
+
+Validação local: `python -m unittest discover -v` e `python -m compileall -q *.py`.
+Os testes V6 cobrem execução do extrator JS no Node com cartões simulados, falhas
+parciais, recusas, aliases de tamanhos e falhas de envio. Não certificam resolução
+real, entrega ao Telegram ou velocidade no catálogo em produção.

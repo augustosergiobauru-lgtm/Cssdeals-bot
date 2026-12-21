@@ -5,135 +5,98 @@ on:
       mode:
         description: 'Descobrir chat ID ou executar monitor'
         type: choice
-        options: [chat-id, monitor, full-scan]
+        options: [chat-id, monitor, full-scan, test]
         default: monitor
-      chain:
-        description: 'Ao terminar, agendar a próxima consulta (corrente de 5 em 5 minutos)'
-        type: boolean
-        default: true
-      cycle:
-        description: 'Número do ciclo na corrente (uso interno)'
-        type: number
-        default: 0
-      max_cycles:
-        description: 'Parar a corrente após N ciclos (0 = sem limite, para testes)'
-        type: number
-        default: 0
-      interval_seconds:
-        description: 'Intervalo alvo entre consultas, em segundos'
-        type: number
-        default: 300
   schedule:
-    # Varredura completa de 3 em 3 horas.
-    - cron: '17 */3 * * *'
-    # Vigia da corrente: se a corrente quebrar, este agendamento a reinicia
-    # em no máximo 30 minutos. O cron de 5 em 5 minutos foi removido porque
-    # o GitHub descarta a maioria dos agendamentos curtos (na prática rodava
-    # só algumas vezes por dia); quem mantém o ritmo de 5 minutos é a
-    # corrente, cada execução chamando a próxima via workflow_dispatch.
-    - cron: '7,37 * * * *'
+    # Cadência alvo; GitHub pode atrasar ou omitir eventos agendados.
+    - cron: '2-59/5 * * * *'
+    - cron: '18 */3 * * *'
 permissions:
   contents: read
-  actions: write
 concurrency:
-  group: cssdeals-monitor
+  group: cssdeals-monitor-${{ github.ref_name }}
   cancel-in-progress: false
 jobs:
   monitor:
-    # Corrente e vigia somente em repositório público (runners padrão gratuitos).
-    # Mantém a varredura completa de 3 em 3 horas também no privado.
-    if: github.event_name != 'schedule' || github.event.schedule == '17 */3 * * *' || github.event.repository.private == false
+    # Branch de desenvolvimento só executa testes, sem dados nem mensagens reais.
+    if: >-
+      inputs.mode == 'test' ||
+      (github.ref_name == 'main' &&
+      (github.event_name != 'schedule' || github.event.schedule == '18 */3 * * *' ||
+      github.event.repository.private == false))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Marcar início
-        id: start
-        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: pip
+      - name: Testes V6
+        if: inputs.mode == 'test'
+        run: python -m unittest discover -v
       - name: Descobrir ID privado
         if: inputs.mode == 'chat-id'
         run: python monitor.py --chat-id
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       - uses: actions/cache/restore@v4
-        if: inputs.mode != 'chat-id'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test'
         with:
           path: data
           key: cssdeals-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: cssdeals-state-
+      - name: Verificar pausa após falha
+        id: cooldown
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test'
+        run: |
+          python - <<'PYTHON'
+          import os, time
+          from pathlib import Path
+          p = Path('data/cooldown')
+          try:
+              paused = p.exists() and float(p.read_text()) > time.time()
+          except (ValueError, OSError):
+              paused = False
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"paused={'true' if paused else 'false'}\n")
+          PYTHON
       - run: pip install -r requirements.txt
-        if: inputs.mode != 'chat-id'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true'
       - name: Cache do Chromium
         id: browser-cache
-        if: inputs.mode != 'chat-id'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
       - name: Instalar Chromium
-        if: inputs.mode != 'chat-id' && steps.browser-cache.outputs.cache-hit != 'true'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true' && steps.browser-cache.outputs.cache-hit != 'true'
         run: python -m playwright install --with-deps --only-shell chromium
       - name: Dependências do Chromium (cache)
-        if: inputs.mode != 'chat-id' && steps.browser-cache.outputs.cache-hit == 'true'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true' && steps.browser-cache.outputs.cache-hit == 'true'
         run: python -m playwright install-deps chromium
       - name: Consultar catálogo
         id: check
         run: |
-          if [ "$SCAN_MODE" = 'full-scan' ] || [ "$SCHEDULE" = '17 */3 * * *' ]; then
+          if [ "$SCAN_MODE" = 'full-scan' ] || [ "$SCHEDULE" = '18 */3 * * *' ]; then
             python -u monitor.py
           else
             python -u fast_monitor.py
           fi
-        if: inputs.mode != 'chat-id'
+        if: inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '2015789519' }}
           SCAN_MODE: ${{ inputs.mode }}
           SCHEDULE: ${{ github.event.schedule }}
+      - name: Pausar 15 minutos após falha
+        if: always() && steps.check.outcome == 'failure'
+        run: |
+          mkdir -p data
+          python -c 'import time; from pathlib import Path; Path("data/cooldown").write_text(str(time.time()+900))'
       - uses: actions/cache/save@v4
-        if: always() && inputs.mode != 'chat-id'
+        if: always() && inputs.mode != 'chat-id' && inputs.mode != 'test' && steps.cooldown.outputs.paused != 'true'
         with:
           path: data
           key: cssdeals-state-${{ github.run_id }}-${{ github.run_attempt }}
-      # Corrente: espera completar o intervalo desde o início desta execução
-      # e chama a próxima. Para parar de vez, crie a variável de repositório
-      # DEALS_CHAIN com valor off (Settings > Secrets and variables > Actions
-      # > Variables); o vigia também respeita essa variável.
-      - name: Chamar próxima consulta
-        if: >-
-          always() && inputs.mode != 'chat-id' && inputs.chain != false
-          && vars.DEALS_CHAIN != 'off' && github.event.repository.private == false
-        env:
-          GH_TOKEN: ${{ github.token }}
-          START_EPOCH: ${{ steps.start.outputs.epoch }}
-          CHECK_OUTCOME: ${{ steps.check.outcome }}
-          CYCLE: ${{ inputs.cycle || 0 }}
-          MAX_CYCLES: ${{ inputs.max_cycles || 0 }}
-          INTERVAL: ${{ inputs.interval_seconds || 300 }}
-        run: |
-          next=$((CYCLE + 1))
-          if [ "$MAX_CYCLES" -gt 0 ] && [ "$next" -gt "$MAX_CYCLES" ]; then
-            echo "Limite de ciclos de teste atingido ($MAX_CYCLES); corrente encerrada."
-            exit 0
-          fi
-          target=$INTERVAL
-          if [ "$CHECK_OUTCOME" != 'success' ]; then
-            # Site recusando ou erro: espaça para 15 minutos em vez de insistir.
-            target=900
-            echo "Consulta falhou; próxima tentativa em 15 minutos."
-          fi
-          elapsed=$(( $(date +%s) - START_EPOCH ))
-          wait=$(( target - elapsed ))
-          if [ "$wait" -gt 0 ]; then
-            echo "Aguardando ${wait}s para completar o intervalo de ${target}s."
-            sleep "$wait"
-          fi
-          gh workflow run monitor.yml --ref "$GITHUB_REF_NAME" \
-            -f mode=monitor -f chain=true \
-            -f cycle="$next" -f max_cycles="$MAX_CYCLES" \
-            -f interval_seconds="$INTERVAL"
-          echo "Próxima consulta chamada (ciclo $next)."

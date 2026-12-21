@@ -13,27 +13,7 @@ from pathlib import Path
 import upgrade
 
 BASE = 'https://www.cssdeals.com'
-EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
- .filter(c => c.querySelector('a[href*="itemid="]'))
- .map(c => {const a=c.querySelector('a[href*="itemid="]'); return {
- id: new URL(a.href).searchParams.get('itemid'), url:a.href,
- title:c.querySelector('h5')?.innerText || 'Produto',
- price:c.querySelector('.mn-price-new')?.innerText || '',
- sku:c.querySelector('.mn-sku')?.innerText || '',
- image:(() => {const img=c.querySelector('img.main-img'); if(!img)return '';
- const cand=[];
- const add=(u,w)=>{if(u && !/loader|placeholder|blank|spacer/i.test(u))cand.push({url:u,width:w||0})};
- const fromSrcset=s=>{(s||'').split(',').forEach(x=>{const p=x.trim().split(/\s+/); if(p[0])add(p[0],parseInt(p[1])||0)})};
- ['data-original','data-full','data-zoom-image','data-large','data-src','data-lazy-src','data-image'].forEach(a=>add(img.getAttribute(a),99999));
- fromSrcset(img.getAttribute('srcset')); fromSrcset(img.getAttribute('data-srcset'));
- c.querySelectorAll('source[srcset]').forEach(s=>fromSrcset(s.getAttribute('srcset')));
- add(img.currentSrc,img.naturalWidth||0); add(img.src,0);
- const dim=u=>{const m=u.match(/(\d{3,4})x(\d{3,4})/)||u.match(/[?&](?:w|width)=(\d{3,4})/); return m?parseInt(m[1]):0};
- cand.forEach(x=>{if(!x.width)x.width=dim(x.url)});
- cand.sort((a,b)=>b.width-a.width);
- const best=cand[0]?.url||'';
- if(!best)return '';
- try{return new URL(best,location.href).href}catch{return best} })()};})"""
+EXTRACT = upgrade.EXTRACT
 
 
 def matches(category, sku, title=''):
@@ -128,12 +108,18 @@ async def main():
         state.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(state) as db:
             upgrade.receive_commands(db, telegram)
-    items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
+    partial = False
+    try:
+        items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
+    except upgrade.PartialScanError as error:
+        items, partial = error.items, True
     path = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as db:
-        sent, initialized = process(db, items, args.dry_run)
+        sent, initialized = upgrade.process_scan(db, items, notify, args.dry_run, partial)
     print(f'Correspondências: {len(items)}. Novos avisos: {sent}.')
+    if partial:
+        raise RuntimeError('Consulta parcial: categoria indisponível; resultados válidos processados.')
     if not initialized and not args.dry_run:
         telegram('sendMessage', {'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'text':
             f'Monitor CSSDeals iniciado. Registrei {len(items)} anúncios existentes. Próximos avisos: tênis EU 45/46 e camisetas 2XL/3XL/4XL.'})
@@ -145,6 +131,7 @@ if __name__ == '__main__':
     except Exception as error:
         print(f'Execução interrompida ({type(error).__name__}). Confira acesso ao catálogo, segredos e limites; nenhum token será exibido.')
         raise SystemExit(1)
+
 
 
 
