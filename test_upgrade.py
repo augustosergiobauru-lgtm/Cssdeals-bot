@@ -83,7 +83,6 @@ class ScanCatalogTests(unittest.IsolatedAsyncioTestCase):
         collect = AsyncMock(side_effect=RuntimeError('HTTP 403'))
         with self.assertRaisesRegex(RuntimeError, 'HTTP 403'):
             await upgrade.scan_catalog(collect, 3, factory)
-        collect.assert_awaited_once()
         browser.close.assert_awaited_once()
 
 class OriginalImageTests(unittest.TestCase):

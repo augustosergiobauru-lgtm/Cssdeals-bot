@@ -62,6 +62,7 @@ def notify(item):
 async def collect(browser, category, category_id, max_pages):
     result = {}
     page = await browser.new_page()
+    await upgrade.block_heavy(page)
     try:
         response = await page.goto(f'{BASE}/shop-left-sidebar.html?id={category_id}',
                                    wait_until='domcontentloaded', timeout=60000)

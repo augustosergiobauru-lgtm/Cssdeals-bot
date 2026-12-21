@@ -1,10 +1,22 @@
 """Shared collection, notification and state logic."""
+import asyncio
 import hashlib
 import os
 import re
 import time
 from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+async def block_heavy(page):
+    """Não baixar foto/fonte/vídeo: o monitor só lê texto e atributos do DOM.
+    A URL da foto continua no atributo da tag, então o alerta não perde a imagem."""
+    async def handler(route):
+        if route.request.resource_type in ('image', 'font', 'media'):
+            await route.abort()
+        else:
+            await route.continue_()
+    await page.route('**/*', handler)
+
 
 async def scan_catalog(collect, max_pages, playwright_factory=None):
     """Reuse one Chromium process, keeping category pages isolated."""
@@ -17,8 +29,13 @@ async def scan_catalog(collect, max_pages, playwright_factory=None):
         browser = await pw.chromium.launch()
         print(f'Chromium iniciado em {time.monotonic() - started:.1f}s (uma vez por consulta).', flush=True)
         try:
-            for category, category_id in (('tenis', 11), ('camisetas', 14)):
-                items.extend(await collect(browser, category, category_id, max_pages))
+            # As duas categorias em paralelo, cada uma na sua página: o tempo
+            # da consulta vira o da categoria mais lenta, não a soma das duas.
+            results = await asyncio.gather(
+                collect(browser, 'tenis', 11, max_pages),
+                collect(browser, 'camisetas', 14, max_pages))
+            for result in results:
+                items.extend(result)
         finally:
             await browser.close()
     return items
@@ -176,6 +193,7 @@ async def verify_free_items(browser, items, matches):
         print('Grátis: nenhum candidato no catálogo filtrado.')
         return
     page = await browser.new_page()
+    await block_heavy(page)
     verified = 0
     try:
         for item in candidates:
