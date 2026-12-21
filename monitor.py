@@ -20,7 +20,20 @@ EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
  title:c.querySelector('h5')?.innerText || 'Produto',
  price:c.querySelector('.mn-price-new')?.innerText || '',
  sku:c.querySelector('.mn-sku')?.innerText || '',
- image:(() => {const img=c.querySelector('img.main-img'); if(!img)return ''; const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||''; const candidates=srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]).map(x=>({url:x[0],width:parseInt(x[1])||0})).sort((a,b)=>b.width-a.width); const original=img.getAttribute('data-original')||img.getAttribute('data-full')||img.getAttribute('data-zoom-image')||img.getAttribute('data-large')||candidates[0]?.url||img.currentSrc||img.src||''; if(!original)return ''; try{return new URL(original,location.href).href}catch{return img.src||''} })()};})"""
+ image:(() => {const img=c.querySelector('img.main-img'); if(!img)return '';
+ const cand=[];
+ const add=(u,w)=>{if(u && !/loader|placeholder|blank|spacer/i.test(u))cand.push({url:u,width:w||0})};
+ const fromSrcset=s=>{(s||'').split(',').forEach(x=>{const p=x.trim().split(/\s+/); if(p[0])add(p[0],parseInt(p[1])||0)})};
+ ['data-original','data-full','data-zoom-image','data-large','data-src','data-lazy-src','data-image'].forEach(a=>add(img.getAttribute(a),99999));
+ fromSrcset(img.getAttribute('srcset')); fromSrcset(img.getAttribute('data-srcset'));
+ c.querySelectorAll('source[srcset]').forEach(s=>fromSrcset(s.getAttribute('srcset')));
+ add(img.currentSrc,img.naturalWidth||0); add(img.src,0);
+ const dim=u=>{const m=u.match(/(\d{3,4})x(\d{3,4})/)||u.match(/[?&](?:w|width)=(\d{3,4})/); return m?parseInt(m[1]):0};
+ cand.forEach(x=>{if(!x.width)x.width=dim(x.url)});
+ cand.sort((a,b)=>b.width-a.width);
+ const best=cand[0]?.url||'';
+ if(!best)return '';
+ try{return new URL(best,location.href).href}catch{return best} })()};})"""
 
 
 def matches(category, sku, title=''):
