@@ -102,3 +102,15 @@ Validação local: `python -m unittest discover -v` e `python -m compileall -q *
 Os testes V6 cobrem execução do extrator JS no Node com cartões simulados, falhas
 parciais, recusas, aliases de tamanhos e falhas de envio. Não certificam resolução
 real, entrega ao Telegram ou velocidade no catálogo em produção.
+
+### V6 — prioridade à rapidez do aviso
+
+Após a base inicial estar completa, os dois coletores entregam cada página de
+resultados a uma fila única de notificações. O primeiro anúncio novo pode ser
+enviado enquanto o navegador ainda consulta as outras páginas e categorias.
+A foto é a URL já publicada no catálogo, sem consulta adicional. Produtos de
+preço zero só entram na fila após a confirmação existente e têm prioridade
+sobre os demais avisos ainda pendentes. A fila é serial para evitar duplicados
+e respeitar o ritmo de envio. A primeira consulta mantém o comportamento de
+baselining; testes e dry-run não enviam avisos. Os logs registram o tempo entre
+a descoberta e o retorno do notificador. O intervalo de busca não mudou.

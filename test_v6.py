@@ -83,3 +83,71 @@ class PartialTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError,'429'):
             await upgrade.scan_catalog(collect,3,factory)
         browser.close.assert_awaited_once()
+
+
+class LiveAlertTests(unittest.IsolatedAsyncioTestCase):
+    async def test_notification_before_other_category_finishes(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            with sqlite3.connect(path) as db:
+                upgrade.process(db, [], Mock())
+            loop = asyncio.get_running_loop()
+            notification = asyncio.Event()
+            received = []
+
+            def send(item):
+                received.append(item['id'])
+                loop.call_soon_threadsafe(notification.set)
+
+            item = {'id':'new','sku':'45','price':'¥30'}
+            async def collect(browser, category, category_id, limit, on_items=None):
+                if category == 'tenis':
+                    on_items([item, item])
+                    return [item]
+                await asyncio.wait_for(notification.wait(), timeout=3)
+                return []
+
+            _, _, factory = test_upgrade.ScanCatalogTests().fixture()
+            items, sent, initialized = await upgrade.scan_with_alerts(
+                collect, 3, path, send, playwright_factory=factory)
+            self.assertEqual((len(items), sent, initialized),(1,1,True))
+            self.assertEqual(received,['new'])
+
+    async def test_free_priority_and_unverified_zero_skipped(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            with sqlite3.connect(path) as db:
+                upgrade.process(db,[],Mock())
+            send = Mock()
+            alerts = upgrade.LiveAlerts(path, send)
+            paid = {'id':'paid','sku':'45','price':'¥30'}
+            free = {'id':'free','sku':'46','price':'¥0'}
+            alerts.enqueue([paid, free])
+            alerts.enqueue([dict(free,free_verified=True)])
+            task = asyncio.create_task(alerts.run())
+            await alerts.finish(task)
+            self.assertEqual([a.args[0]['id'] for a in send.call_args_list], ['free','paid'])
+
+    async def test_initial_baseline_does_not_stream(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.sqlite'
+            send = Mock()
+            async def collect(browser, category, category_id, limit, on_items=None):
+                self.assertIsNone(on_items)
+                return [{'id':category,'sku':'45','price':'¥30'}]
+            _, _, factory = test_upgrade.ScanCatalogTests().fixture()
+            items, sent, initialized = await upgrade.scan_with_alerts(
+                collect, 3, path, send, playwright_factory=factory)
+            self.assertEqual((len(items),sent,initialized),(2,0,False))
+            send.assert_not_called()

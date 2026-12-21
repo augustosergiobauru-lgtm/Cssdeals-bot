@@ -26,16 +26,28 @@ jobs:
       - name: Consulta unica somente leitura
         run: |
           python -u - <<'PY'
-          import asyncio, time
+          import asyncio, time, tempfile, sqlite3
+          from pathlib import Path
           import fast_monitor, upgrade
 
           async def main():
-              start = time.monotonic()
-              items = await upgrade.scan_catalog(fast_monitor.collect, 100)
-              print(f'V6 tempo total: {time.monotonic()-start:.2f}s')
-              print(f'V6 correspondencias: {len(items)}')
-              print(f'V6 URLs de imagem validas: {sum(bool(upgrade.image_url(i.get("image"))) for i in items)}')
-              print('Sem envio Telegram e sem gravacao de estado.')
+              with tempfile.TemporaryDirectory() as test_dir:
+                  path = Path(test_dir) / 'test.sqlite'
+                  with sqlite3.connect(path) as db:
+                      upgrade.process(db, [], lambda _: None)
+                  start = time.monotonic()
+                  events = []
+                  def simulated_notify(item):
+                      events.append((time.monotonic()-start, bool(upgrade.image_url(item.get("image")))))
+                  items, sent, _ = await upgrade.scan_with_alerts(
+                      fast_monitor.collect, 100, path, simulated_notify)
+                  print(f'V6 tempo total: {time.monotonic()-start:.2f}s')
+                  print(f'V6 correspondencias: {len(items)}')
+                  print(f'V6 alertas simulados: {sent}')
+                  if events:
+                      print(f'V6 primeiro alerta simulado: {events[0][0]:.2f}s')
+                      print(f'V6 alertas com URL foto: {sum(e[1] for e in events)}')
+                  print('Entrega simulada: nenhum envio Telegram; banco temporario.')
 
           asyncio.run(main())
           PY

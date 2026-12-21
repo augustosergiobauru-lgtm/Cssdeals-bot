@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -182,7 +183,7 @@ def process(db, items, notify, dry_run=False):
         if current is not None:
             db.executemany('INSERT OR REPLACE INTO prices VALUES (?,?)',[(key,str(current)),(legacy,str(current))])
         db.commit()
-    if not dry_run:
+    if not dry_run and not initialized:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('initialized','1')")
         db.commit()
     if failures:
@@ -196,6 +197,97 @@ def process_scan(db, items, notify, dry_run=False, partial=False):
         if not db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone():
             raise RuntimeError('Primeira consulta incompleta; base não inicializada.')
     return process(db, items, notify, dry_run)
+
+
+class LiveAlerts:
+    """Single notification worker, independent of browser/pagination work.
+
+    Only used with a previously initialized database. No extra catalog requests.
+    Verified free items get priority over other queued items.
+    """
+    def __init__(self, path, notify):
+        self.path, self.notify = path, notify
+        self.queue = asyncio.PriorityQueue()
+        self.seen = set()
+        self.sequence = 0
+        self.sent = 0
+        self.failures = 0
+
+    def enqueue(self, items):
+        for item in items:
+            free = money(item.get('price', '')) == 0
+            if free and not item.get('free_verified'):
+                continue
+            key = (sku_key(item), free)
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            self.sequence += 1
+            self.queue.put_nowait((0 if free else 1, self.sequence,
+                                   dict(item), time.monotonic()))
+
+    def deliver(self, item, discovered):
+        def send(event):
+            self.notify(event)
+            self.sent += 1
+            print(f'Notificação confirmada em {time.monotonic()-discovered:.2f}s após descoberta.',
+                  flush=True)
+        with sqlite3.connect(self.path) as db:
+            process(db, [item], send)
+
+    async def run(self):
+        while True:
+            _, _, item, discovered = await self.queue.get()
+            try:
+                if item is None:
+                    return
+                await asyncio.to_thread(self.deliver, item, discovered)
+            except RuntimeError:
+                self.failures += 1
+            finally:
+                self.queue.task_done()
+
+    async def finish(self, task):
+        # Sentinel is ordered after every queued notification.
+        self.sequence += 1
+        self.queue.put_nowait((2, self.sequence, None, 0))
+        await task
+
+
+async def scan_with_alerts(collect, max_pages, path, notify, dry_run=False,
+                           playwright_factory=None):
+    """Stream only after baseline; otherwise retain complete-scan semantics."""
+    initialized = False
+    if not dry_run:
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+            initialized = bool(db.execute(
+                "SELECT value FROM settings WHERE key='initialized'").fetchone())
+    if initialized:
+        alerts = LiveAlerts(path, notify)
+        task = asyncio.create_task(alerts.run())
+        async def streaming_collect(browser, category, category_id, limit):
+            return await collect(browser, category, category_id, limit,
+                                 on_items=alerts.enqueue)
+        try:
+            items = await scan_catalog(streaming_collect, max_pages, playwright_factory)
+        finally:
+            await alerts.finish(task)
+        if alerts.failures:
+            raise RuntimeError(f'{alerts.failures} avisos não confirmados; elegíveis na próxima consulta.')
+        return items, alerts.sent, True
+
+    # Dry runs and first scans must not send early or silently establish a partial baseline.
+    partial = False
+    try:
+        items = await scan_catalog(collect, max_pages, playwright_factory)
+    except PartialScanError as error:
+        items, partial = error.items, True
+    with sqlite3.connect(path) as db:
+        sent, initialized = process_scan(db, items, notify, dry_run, partial)
+    if partial:
+        raise RuntimeError('Consulta parcial: categoria indisponível.')
+    return items, sent, initialized
 
 
 def receive_commands(db, telegram):

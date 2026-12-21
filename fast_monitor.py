@@ -52,7 +52,7 @@ def telegram(method, payload):
 def notify(item):
     return upgrade.notify(item, telegram)
 
-async def collect(browser, category, category_id, max_pages):
+async def collect(browser, category, category_id, max_pages, on_items=None):
     """Use os filtros reais da página; não envia requisições fora do navegador."""
     import time
     started = time.monotonic()
@@ -111,12 +111,18 @@ async def collect(browser, category, category_id, max_pages):
                 if number > 1:
                     target = page.locator('#pagination a').filter(has_text=re.compile(f'^{number}$'))
                     rows, _ = await load_filter(target.click, size, number)
+                discovered = []
                 for item in rows:
                     if matches(category, item['sku'], item['title']):
                         item['category'] = category
                         result[item['id'] + '|' + item['sku']] = item
+                        discovered.append(item)
+                if on_items:
+                    on_items(discovered)
             print(f'{category}: tamanho {size}, {pages} páginas, {total} anúncios', flush=True)
         await upgrade.verify_free_items(browser, result.values(), matches)
+        if on_items:
+            on_items(i for i in result.values() if i.get('free_verified'))
     finally:
         await page.close()
     print(f'{category}: {len(result)} correspondências em {time.monotonic()-started:.1f}s', flush=True)
@@ -144,18 +150,11 @@ async def main():
         state.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(state) as db:
             upgrade.receive_commands(db, telegram)
-    partial = False
-    try:
-        items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
-    except upgrade.PartialScanError as error:
-        items, partial = error.items, True
     path = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as db:
-        sent, initialized = upgrade.process_scan(db, items, notify, args.dry_run, partial)
+    items, sent, initialized = await upgrade.scan_with_alerts(
+        collect, int(os.environ.get('MAX_PAGES', '100')), path, notify, args.dry_run)
     print(f'Correspondências: {len(items)}. Novos avisos: {sent}.')
-    if partial:
-        raise RuntimeError('Consulta parcial: categoria indisponível; resultados válidos processados.')
     if not initialized and not args.dry_run:
         telegram('sendMessage', {'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'text':
             f'Monitor CSSDeals iniciado. Registrei {len(items)} anúncios existentes. Próximos avisos: tênis EU 45/46 e camisetas 2XL/3XL/4XL.'})
