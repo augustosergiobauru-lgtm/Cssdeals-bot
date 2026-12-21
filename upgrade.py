@@ -1,8 +1,55 @@
-"""Shared V2 notification and state logic; no additional site requests."""
+"""Shared collection, notification and state logic."""
+import asyncio
 import hashlib
 import os
 import re
+import time
+from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+async def block_heavy(page):
+    """Não baixar foto/fonte/vídeo: o monitor só lê texto e atributos do DOM.
+    A URL da foto continua no atributo da tag, então o alerta não perde a imagem."""
+    async def handler(route):
+        if route.request.resource_type in ('image', 'font', 'media'):
+            await route.abort()
+        else:
+            await route.continue_()
+    await page.route('**/*', handler)
+
+
+async def scan_catalog(collect, max_pages, playwright_factory=None):
+    """Reuse one Chromium process, keeping category pages isolated."""
+    if playwright_factory is None:
+        from playwright.async_api import async_playwright
+        playwright_factory = async_playwright
+    items = []
+    started = time.monotonic()
+    async with playwright_factory() as pw:
+        browser = await pw.chromium.launch()
+        print(f'Chromium iniciado em {time.monotonic() - started:.1f}s (uma vez por consulta).', flush=True)
+        try:
+            # As duas categorias em paralelo, cada uma na sua página: o tempo
+            # da consulta vira o da categoria mais lenta, não a soma das duas.
+            results = await asyncio.gather(
+                collect(browser, 'tenis', 11, max_pages),
+                collect(browser, 'camisetas', 14, max_pages))
+            for result in results:
+                items.extend(result)
+        finally:
+            await browser.close()
+    return items
+
+
+def image_url(value):
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password:
+            return value
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return None
+
 
 def money(value):
     m = re.fullmatch(r'\s*(?:¥|￥|CNY|RMB)\s*(\d+(?:\.\d{1,2})?)\s*', str(value), re.I)
@@ -29,13 +76,15 @@ def notify(item, telegram):
     if item.get('free_verified'):
         text += '\nZero pontos exigidos; estoque indicado no site. Frete e impostos à parte.'
     url = item['url']
-    if item.get('image') and len(text)+len(url)+1 <= 1024:
+    image = image_url(item.get('image') or '')
+    original = {'reply_markup': {'inline_keyboard': [[{'text': 'Abrir imagem original', 'url': image}]]}} if image else {}
+    if image and len(text)+len(url)+1 <= 1024:
         try:
-            telegram('sendPhoto', {'chat_id':chat,'photo':item['image'],'caption':text+'\n'+url})
+            telegram('sendPhoto', {'chat_id':chat,'photo':image,'caption':text+'\n'+url, **original})
             return
         except RuntimeError:
             pass
-    telegram('sendMessage', {'chat_id':chat,'text':text[:3500]+'\n'+url})
+    telegram('sendMessage', {'chat_id':chat,'text':text[:3500]+'\n'+url, **original})
 
 def process(db, items, notify, dry_run=False):
     db.execute('CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)')
@@ -144,6 +193,7 @@ async def verify_free_items(browser, items, matches):
         print('Grátis: nenhum candidato no catálogo filtrado.')
         return
     page = await browser.new_page()
+    await block_heavy(page)
     verified = 0
     try:
         for item in candidates:

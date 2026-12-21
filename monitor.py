@@ -13,14 +13,14 @@ from pathlib import Path
 import upgrade
 
 BASE = 'https://www.cssdeals.com'
-EXTRACT = """() => Array.from(document.querySelectorAll('.mn-product-card'))
+EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
  .filter(c => c.querySelector('a[href*="itemid="]'))
  .map(c => {const a=c.querySelector('a[href*="itemid="]'); return {
  id: new URL(a.href).searchParams.get('itemid'), url:a.href,
  title:c.querySelector('h5')?.innerText || 'Produto',
  price:c.querySelector('.mn-price-new')?.innerText || '',
  sku:c.querySelector('.mn-sku')?.innerText || '',
- image:(() => {const img=c.querySelector('img.main-img'); if(!img)return ''; const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||''; const candidates=srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]).map(x=>({url:x[0],width:parseInt(x[1])||0})).sort((a,b)=>b.width-a.width); const original=img.getAttribute('data-original')||img.getAttribute('data-full')||img.getAttribute('data-zoom-image')||img.getAttribute('data-large')||candidates[0]?.url||img.currentSrc||img.src||''; try{return new URL(original,location.href).href}catch{return img.src||''} })()};})"""
+ image:(() => {const img=c.querySelector('img.main-img'); if(!img)return ''; const srcset=img.getAttribute('srcset')||img.getAttribute('data-srcset')||''; const candidates=srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]).map(x=>({url:x[0],width:parseInt(x[1])||0})).sort((a,b)=>b.width-a.width); const original=img.getAttribute('data-original')||img.getAttribute('data-full')||img.getAttribute('data-zoom-image')||img.getAttribute('data-large')||candidates[0]?.url||img.currentSrc||img.src||''; if(!original)return ''; try{return new URL(original,location.href).href}catch{return img.src||''} })()};})"""
 
 
 def matches(category, sku, title=''):
@@ -59,40 +59,38 @@ def telegram(method, payload):
 def notify(item):
     return upgrade.notify(item, telegram)
 
-async def collect(category, category_id, max_pages):
-    from playwright.async_api import async_playwright
+async def collect(browser, category, category_id, max_pages):
     result = {}
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch()
-        page = await browser.new_page()
-        try:
-            response = await page.goto(f'{BASE}/shop-left-sidebar.html?id={category_id}',
-                                       wait_until='domcontentloaded', timeout=60000)
-            if response and response.status >= 400:
-                raise RuntimeError(f'CSSDeals retornou HTTP {response.status}; consulta interrompida.')
-            await page.locator('.mn-product-card a[href*="itemid="]').first.wait_for(timeout=60000)
-            for number in range(1, max_pages + 1):
-                rows = await page.evaluate(EXTRACT)
-                if not rows:
-                    raise RuntimeError('Catálogo vazio ou estrutura alterada; estado anterior preservado.')
-                for item in rows:
-                    if matches(category, item['sku'], item['title']):
-                        item['category'] = category
-                        result[item['id']] = item
-                next_page = page.locator('#pagination a').filter(has_text=re.compile(f'^{number+1}$'))
-                if not await next_page.count():
-                    break
-                if number == max_pages:
-                    raise RuntimeError('Limite de páginas atingido; aumente MAX_PAGES antes de ativar.')
-                previous = [r['id'] for r in rows]
-                await next_page.click()
-                await page.wait_for_function(
-                    "previous => {const ids=Array.from(document.querySelectorAll('.mn-product-card a.image[href*=\"itemid=\"]')).map(a=>new URL(a.href).searchParams.get('itemid'));return ids.length>0 && JSON.stringify(ids)!==JSON.stringify(previous)}",
-                    arg=previous, timeout=60000)
-                await page.wait_for_timeout(1500)
-            await upgrade.verify_free_items(browser, result.values(), matches)
-        finally:
-            await browser.close()
+    page = await browser.new_page()
+    await upgrade.block_heavy(page)
+    try:
+        response = await page.goto(f'{BASE}/shop-left-sidebar.html?id={category_id}',
+                                   wait_until='domcontentloaded', timeout=60000)
+        if response and response.status >= 400:
+            raise RuntimeError(f'CSSDeals retornou HTTP {response.status}; consulta interrompida.')
+        await page.locator('.mn-product-card a[href*="itemid="]').first.wait_for(timeout=60000)
+        for number in range(1, max_pages + 1):
+            rows = await page.evaluate(EXTRACT)
+            if not rows:
+                raise RuntimeError('Catálogo vazio ou estrutura alterada; estado anterior preservado.')
+            for item in rows:
+                if matches(category, item['sku'], item['title']):
+                    item['category'] = category
+                    result[item['id']] = item
+            next_page = page.locator('#pagination a').filter(has_text=re.compile(f'^{number+1}$'))
+            if not await next_page.count():
+                break
+            if number == max_pages:
+                raise RuntimeError('Limite de páginas atingido; aumente MAX_PAGES antes de ativar.')
+            previous = [r['id'] for r in rows]
+            await next_page.click()
+            await page.wait_for_function(
+                "previous => {const ids=Array.from(document.querySelectorAll('.mn-product-card a.image[href*=\"itemid=\"]')).map(a=>new URL(a.href).searchParams.get('itemid'));return ids.length>0 && JSON.stringify(ids)!==JSON.stringify(previous)}",
+                arg=previous, timeout=60000)
+            await page.wait_for_timeout(1500)
+        await upgrade.verify_free_items(browser, result.values(), matches)
+    finally:
+        await page.close()
     return list(result.values())
 
 
@@ -117,9 +115,7 @@ async def main():
         state.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(state) as db:
             upgrade.receive_commands(db, telegram)
-    items = []
-    for category, category_id in [('tenis', 11), ('camisetas', 14)]:
-        items.extend(await collect(category, category_id, int(os.environ.get('MAX_PAGES', '100'))))
+    items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
     path = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as db:
