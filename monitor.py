@@ -13,27 +13,7 @@ from pathlib import Path
 import upgrade
 
 BASE = 'https://www.cssdeals.com'
-EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
- .filter(c => c.querySelector('a[href*="itemid="]'))
- .map(c => {const a=c.querySelector('a[href*="itemid="]'); return {
- id: new URL(a.href).searchParams.get('itemid'), url:a.href,
- title:c.querySelector('h5')?.innerText || 'Produto',
- price:c.querySelector('.mn-price-new')?.innerText || '',
- sku:c.querySelector('.mn-sku')?.innerText || '',
- image:(() => {const img=c.querySelector('img.main-img'); if(!img)return '';
- const cand=[];
- const add=(u,w)=>{if(u && !/loader|placeholder|blank|spacer/i.test(u))cand.push({url:u,width:w||0})};
- const fromSrcset=s=>{(s||'').split(',').forEach(x=>{const p=x.trim().split(/\s+/); if(p[0])add(p[0],parseInt(p[1])||0)})};
- ['data-original','data-full','data-zoom-image','data-large','data-src','data-lazy-src','data-image'].forEach(a=>add(img.getAttribute(a),99999));
- fromSrcset(img.getAttribute('srcset')); fromSrcset(img.getAttribute('data-srcset'));
- c.querySelectorAll('source[srcset]').forEach(s=>fromSrcset(s.getAttribute('srcset')));
- add(img.currentSrc,img.naturalWidth||0); add(img.src,0);
- const dim=u=>{const m=u.match(/(\d{3,4})x(\d{3,4})/)||u.match(/[?&](?:w|width)=(\d{3,4})/); return m?parseInt(m[1]):0};
- cand.forEach(x=>{if(!x.width)x.width=dim(x.url)});
- cand.sort((a,b)=>b.width-a.width);
- const best=cand[0]?.url||'';
- if(!best)return '';
- try{return new URL(best,location.href).href}catch{return best} })()};})"""
+EXTRACT = upgrade.EXTRACT
 
 
 def matches(category, sku, title=''):
@@ -72,7 +52,7 @@ def telegram(method, payload):
 def notify(item):
     return upgrade.notify(item, telegram)
 
-async def collect(browser, category, category_id, max_pages):
+async def collect(browser, category, category_id, max_pages, on_items=None):
     result = {}
     page = await browser.new_page()
     await upgrade.block_heavy(page)
@@ -86,10 +66,14 @@ async def collect(browser, category, category_id, max_pages):
             rows = await page.evaluate(EXTRACT)
             if not rows:
                 raise RuntimeError('Catálogo vazio ou estrutura alterada; estado anterior preservado.')
+            discovered = []
             for item in rows:
                 if matches(category, item['sku'], item['title']):
                     item['category'] = category
                     result[item['id']] = item
+                    discovered.append(item)
+            if on_items:
+                on_items(discovered)
             next_page = page.locator('#pagination a').filter(has_text=re.compile(f'^{number+1}$'))
             if not await next_page.count():
                 break
@@ -102,6 +86,8 @@ async def collect(browser, category, category_id, max_pages):
                 arg=previous, timeout=60000)
             await page.wait_for_timeout(1500)
         await upgrade.verify_free_items(browser, result.values(), matches)
+        if on_items:
+            on_items(i for i in result.values() if i.get('free_verified'))
     finally:
         await page.close()
     return list(result.values())
@@ -128,11 +114,10 @@ async def main():
         state.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(state) as db:
             upgrade.receive_commands(db, telegram)
-    items = await upgrade.scan_catalog(collect, int(os.environ.get('MAX_PAGES', '100')))
     path = Path(os.environ.get('STATE_PATH', 'data/state.sqlite'))
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as db:
-        sent, initialized = process(db, items, args.dry_run)
+    items, sent, initialized = await upgrade.scan_with_alerts(
+        collect, int(os.environ.get('MAX_PAGES', '100')), path, notify, args.dry_run)
     print(f'Correspondências: {len(items)}. Novos avisos: {sent}.')
     if not initialized and not args.dry_run:
         telegram('sendMessage', {'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'text':
@@ -145,6 +130,7 @@ if __name__ == '__main__':
     except Exception as error:
         print(f'Execução interrompida ({type(error).__name__}). Confira acesso ao catálogo, segredos e limites; nenhum token será exibido.')
         raise SystemExit(1)
+
 
 
 

@@ -14,7 +14,7 @@ Monitor separado de qualquer outro projeto. Token Telegram somente em GitHub Act
 ## Agendamento e custo
 
 Repositório público após autorização explícita do proprietário em 27/11/2026.
-Consulta rápida habilitada a cada cinco minutos (cron `2-59/5 * * * *`).
+Consulta rápida com intervalo alvo de cinco minutos (corrente existente da V5 e vigia).
 A varredura completa complementar continua a cada três horas. Se o repositório voltar
 para privado, os eventos do cron rápido são ignorados sem iniciar runner.
 
@@ -53,7 +53,7 @@ Antes de tornar o repositório público, revise também histórico, logs e dados
 
 A primeira execução registra a base e envia uma confirmação; não envia todos os anúncios.
 As próximas execuções enviam novos anúncios ou novos tamanhos com preço em yuan, link e
-foto quando disponível. Não monitora redução de preço.
+foto quando disponível. Também monitora redução de preço.
 Ambos os coletores compartilham a mesma base SQLite e a mesma fila de execução para evitar duplicados.
 O cache é salvo mesmo após falha parcial de envio. Se expirar ou for removido, uma nova base
 será criada e as novidades daquele intervalo não serão enviadas retroativamente.
@@ -74,3 +74,41 @@ python fast_monitor.py
 `--dry-run` não envia Telegram nem marca anúncios como vistos.
 `MAX_PAGES` (padrão 100) limita as páginas por filtro; a varredura completa usa esse limite por categoria.
 Os testes locais cobrem tamanhos, números fracionados, exclusões, base inicial, duplicados e reenvio após falha.
+
+
+## V6 — motor de notificações antecipadas
+
+- Extrator de imagens compartilhado entre consulta rápida e completa; usa somente URLs
+  publicadas no cartão, descarta placeholders e URLs inválidas, compara dimensões
+  informadas e preserva metadados de imagem original. Não transfere imagens adicionais
+  na coleta nem consegue confirmar a resolução de arquivos que o site não informa.
+- Telegram mantém a prévia com botão para abrir a URL original disponibilizada no
+  catálogo; a prévia pode ser comprimida.
+- Falha de categoria aproveita a outra categoria apenas se a base já estiver
+  inicializada. Recusa do site (403/429) interrompe a consulta; não há contorno.
+- Falha de envio não impede os demais avisos; o item não confirmado permanece elegível
+  se voltar a aparecer. As chaves antigas são preservadas e novos tamanhos equivalentes
+  (XXL/2XL etc.) são normalizados quando observados. Um aviso pode repetir se o processo
+  for interrompido entre o envio e a confirmação no SQLite.
+- Produção mantém o agendamento já testado da V5: intervalo alvo de cinco minutos
+  e varredura completa complementar de três em três horas, com execução serial e
+  pausa de quinze minutos após falhas. O GitHub pode atrasar as execuções.
+  O cache continua sujeito a expiração, portanto não é armazenamento permanente.
+- O workflow isolado de validação permanece na branch de desenvolvimento.
+
+Validação local: `python -m unittest discover -v` e `python -m compileall -q *.py`.
+Os testes V6 cobrem execução do extrator JS no Node com cartões simulados, falhas
+parciais, recusas, aliases de tamanhos e falhas de envio. Não certificam resolução
+real, entrega ao Telegram ou velocidade no catálogo em produção.
+
+### V6 — prioridade à rapidez do aviso
+
+Após a base inicial estar completa, os dois coletores entregam cada página de
+resultados a uma fila única de notificações. O primeiro anúncio novo pode ser
+enviado enquanto o navegador ainda consulta as outras páginas e categorias.
+A foto é a URL já publicada no catálogo, sem consulta adicional. Produtos de
+preço zero só entram na fila após a confirmação existente e têm prioridade
+sobre os demais avisos ainda pendentes. A fila é serial para evitar duplicados
+e respeitar o ritmo de envio. A primeira consulta mantém o comportamento de
+baselining; testes e dry-run não enviam avisos. Os logs registram o tempo entre
+a descoberta e o retorno do notificador. O intervalo de busca não mudou.

@@ -3,9 +3,43 @@ import asyncio
 import hashlib
 import os
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+EXTRACT = r"""() => Array.from(document.querySelectorAll('.mn-product-card'))
+ .filter(c => c.querySelector('a[href*="itemid="]'))
+ .map(c => {const a=c.querySelector('a[href*="itemid="]'); return {
+ id: new URL(a.href).searchParams.get('itemid'), url:a.href,
+ title:c.querySelector('h5')?.innerText || 'Produto',
+ price:c.querySelector('.mn-price-new')?.innerText || '',
+ sku:c.querySelector('.mn-sku')?.innerText || '',
+ image:(() => {const img=c.querySelector('img.main-img'); if(!img)return '';
+ const cand=[];
+ const dim=u=>{const m=u.match(/(\d{3,4})x(\d{3,4})/)||u.match(/[?&](?:w|width)=(\d{3,4})/); return m?parseInt(m[1]):0};
+ const add=(u,w,original=false)=>{
+   if(!u || /loader|placeholder|blank|spacer/i.test(u))return;
+   try{const parsed=new URL(u,location.href);if(parsed.protocol!=='https:'||parsed.username||parsed.password)return;
+     cand.push({url:parsed.href,width:w||dim(parsed.href),original});}catch{}
+ };
+ const fromSrcset=s=>{(s||'').split(',').forEach(x=>{const p=x.trim().split(/\s+/); if(p[0])add(p[0],/^\d+w$/.test(p[1]||'')?parseInt(p[1]):0)})};
+ ['data-original','data-full','data-zoom-image','data-large'].forEach(a=>add(img.getAttribute(a),0,true));
+ ['data-src','data-lazy-src','data-image'].forEach(a=>add(img.getAttribute(a),0));
+ fromSrcset(img.getAttribute('srcset')); fromSrcset(img.getAttribute('data-srcset'));
+ c.querySelectorAll('source[srcset]').forEach(s=>fromSrcset(s.getAttribute('srcset')));
+ add(img.currentSrc,img.naturalWidth||0); add(img.src,0);
+ // Explicit original/full-size metadata outranks an unmeasured lazy thumbnail;
+ // when both widths are known, prefer the larger genuine candidate.
+ cand.sort((a,b)=> {
+   const rank=x=>x.original && !x.width ? 1e6 : x.width;
+   return rank(b)-rank(a) || Number(b.original)-Number(a.original);
+ });
+ const best=cand[0]?.url||'';
+ if(!best)return '';
+ try{return new URL(best,location.href).href}catch{return best} })()};})"""
+
+
 
 async def block_heavy(page):
     """Não baixar foto/fonte/vídeo: o monitor só lê texto e atributos do DOM.
@@ -16,6 +50,12 @@ async def block_heavy(page):
         else:
             await route.continue_()
     await page.route('**/*', handler)
+
+
+class PartialScanError(RuntimeError):
+    def __init__(self, items):
+        super().__init__('Uma categoria falhou; resultados parciais preservados.')
+        self.items = items
 
 
 async def scan_catalog(collect, max_pages, playwright_factory=None):
@@ -33,9 +73,17 @@ async def scan_catalog(collect, max_pages, playwright_factory=None):
             # da consulta vira o da categoria mais lenta, não a soma das duas.
             results = await asyncio.gather(
                 collect(browser, 'tenis', 11, max_pages),
-                collect(browser, 'camisetas', 14, max_pages))
+                collect(browser, 'camisetas', 14, max_pages),
+                return_exceptions=True)
+            failures = [r for r in results if isinstance(r, BaseException)]
             for result in results:
-                items.extend(result)
+                if not isinstance(result, BaseException):
+                    items.extend(result)
+            if failures:
+                # Do not attempt alternative access when the site refuses a request.
+                if not items or any('403' in str(e) or '429' in str(e) for e in failures):
+                    raise failures[0]
+                raise PartialScanError(items)
         finally:
             await browser.close()
     return items
@@ -86,23 +134,34 @@ def notify(item, telegram):
             pass
     telegram('sendMessage', {'chat_id':chat,'text':text[:3500]+'\n'+url, **original})
 
+def sku_key(item):
+    sku = ' '.join(item['sku'].upper().split())
+    sku = re.sub(r'(?<![A-Z0-9])(?:XXXXL|XXXL|XXL)(?![A-Z0-9])',
+                 lambda m: str(len(m[0])-1)+'XL', sku)
+    return hashlib.sha256(f"{item['id']}|{sku}".encode()).hexdigest()
+
+
 def process(db, items, notify, dry_run=False):
     db.execute('CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)')
     db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, amount TEXT)')
     initialized = bool(db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone())
     sent = 0
+    failures = 0
     db.execute('CREATE TABLE IF NOT EXISTS free_seen (key TEXT PRIMARY KEY)')
     for item in sorted(items, key=lambda x: not x.get('free_verified', False)):
-        key = hashlib.sha256(f"{item['id']}|{item['sku']}".encode()).hexdigest()
-        seen = db.execute('SELECT 1 FROM seen WHERE key=?',(key,)).fetchone()
+        legacy = hashlib.sha256(f"{item['id']}|{item['sku']}".encode()).hexdigest()
+        key = sku_key(item)
+        seen = db.execute('SELECT 1 FROM seen WHERE key IN (?,?)',(key,legacy)).fetchone()
         row = db.execute('SELECT amount FROM prices WHERE key=?',(key,)).fetchone()
+        if row is None:
+            row = db.execute('SELECT amount FROM prices WHERE key=?',(legacy,)).fetchone()
         current = money(item.get('price',''))
         previous = Decimal(row[0]) if row else None
         if current == 0 and not item.get('free_verified'):
             continue
         free = current == 0 and item.get('free_verified') is True
-        free_new = free and not db.execute('SELECT 1 FROM free_seen WHERE key=?',(key,)).fetchone()
+        free_new = free and not db.execute('SELECT 1 FROM free_seen WHERE key IN (?,?)',(key,legacy)).fetchone()
         drop = previous is not None and current is not None and current < previous
         if dry_run:
             if not seen or drop or free_new:
@@ -112,18 +171,123 @@ def process(db, items, notify, dry_run=False):
             event = dict(item)
             if drop:
                 event['previous_price'] = str(previous)
-            notify(event)
+            try:
+                notify(event)
+            except RuntimeError:
+                failures += 1
+                continue
             sent += 1
-        if free_new:
-            db.execute('INSERT OR IGNORE INTO free_seen VALUES (?)',(key,))
-        db.execute('INSERT OR IGNORE INTO seen VALUES (?)',(key,))
+        if free:
+            db.executemany('INSERT OR IGNORE INTO free_seen VALUES (?)',[(key,),(legacy,)])
+        db.executemany('INSERT OR IGNORE INTO seen VALUES (?)',[(key,),(legacy,)])
         if current is not None:
-            db.execute('INSERT OR REPLACE INTO prices VALUES (?,?)',(key,str(current)))
+            db.executemany('INSERT OR REPLACE INTO prices VALUES (?,?)',[(key,str(current)),(legacy,str(current))])
         db.commit()
-    if not dry_run:
+    if not dry_run and not initialized:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('initialized','1')")
         db.commit()
+    if failures:
+        raise RuntimeError(f'{failures} avisos não confirmados; serão elegíveis na próxima consulta.')
     return sent, initialized
+
+
+def process_scan(db, items, notify, dry_run=False, partial=False):
+    if partial and not dry_run:
+        db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+        if not db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone():
+            raise RuntimeError('Primeira consulta incompleta; base não inicializada.')
+    return process(db, items, notify, dry_run)
+
+
+class LiveAlerts:
+    """Single notification worker, independent of browser/pagination work.
+
+    Only used with a previously initialized database. No extra catalog requests.
+    Verified free items get priority over other queued items.
+    """
+    def __init__(self, path, notify):
+        self.path, self.notify = path, notify
+        self.queue = asyncio.PriorityQueue()
+        self.seen = set()
+        self.sequence = 0
+        self.sent = 0
+        self.failures = 0
+
+    def enqueue(self, items):
+        for item in items:
+            free = money(item.get('price', '')) == 0
+            if free and not item.get('free_verified'):
+                continue
+            key = (sku_key(item), free)
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            self.sequence += 1
+            self.queue.put_nowait((0 if free else 1, self.sequence,
+                                   dict(item), time.monotonic()))
+
+    def deliver(self, item, discovered):
+        def send(event):
+            self.notify(event)
+            self.sent += 1
+            print(f'Notificação confirmada em {time.monotonic()-discovered:.2f}s após descoberta.',
+                  flush=True)
+        with sqlite3.connect(self.path) as db:
+            process(db, [item], send)
+
+    async def run(self):
+        while True:
+            _, _, item, discovered = await self.queue.get()
+            try:
+                if item is None:
+                    return
+                await asyncio.to_thread(self.deliver, item, discovered)
+            except RuntimeError:
+                self.failures += 1
+            finally:
+                self.queue.task_done()
+
+    async def finish(self, task):
+        # Sentinel is ordered after every queued notification.
+        self.sequence += 1
+        self.queue.put_nowait((2, self.sequence, None, 0))
+        await task
+
+
+async def scan_with_alerts(collect, max_pages, path, notify, dry_run=False,
+                           playwright_factory=None):
+    """Stream only after baseline; otherwise retain complete-scan semantics."""
+    initialized = False
+    if not dry_run:
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+            initialized = bool(db.execute(
+                "SELECT value FROM settings WHERE key='initialized'").fetchone())
+    if initialized:
+        alerts = LiveAlerts(path, notify)
+        task = asyncio.create_task(alerts.run())
+        async def streaming_collect(browser, category, category_id, limit):
+            return await collect(browser, category, category_id, limit,
+                                 on_items=alerts.enqueue)
+        try:
+            items = await scan_catalog(streaming_collect, max_pages, playwright_factory)
+        finally:
+            await alerts.finish(task)
+        if alerts.failures:
+            raise RuntimeError(f'{alerts.failures} avisos não confirmados; elegíveis na próxima consulta.')
+        return items, alerts.sent, True
+
+    # Dry runs and first scans must not send early or silently establish a partial baseline.
+    partial = False
+    try:
+        items = await scan_catalog(collect, max_pages, playwright_factory)
+    except PartialScanError as error:
+        items, partial = error.items, True
+    with sqlite3.connect(path) as db:
+        sent, initialized = process_scan(db, items, notify, dry_run, partial)
+    if partial:
+        raise RuntimeError('Consulta parcial: categoria indisponível.')
+    return items, sent, initialized
 
 
 def receive_commands(db, telegram):
@@ -227,3 +391,4 @@ async def verify_free_items(browser, items, matches):
     finally:
         await page.close()
     print(f'Grátis: {len(candidates)} candidatos; {verified} confirmados pelo catálogo.')
+
