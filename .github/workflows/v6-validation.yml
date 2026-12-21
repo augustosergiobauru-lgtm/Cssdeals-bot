@@ -1,0 +1,41 @@
+name: V6 - Validacao isolada
+on:
+  push:
+    branches: [v6-velocidade-fotos]
+    paths: ['.github/workflows/v6-validation.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cssdeals-v6-validation
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Testes locais
+        run: python -m unittest discover -v
+      - name: Dependencias
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps --only-shell chromium
+      - name: Consulta unica somente leitura
+        run: |
+          python -u - <<'PY'
+          import asyncio, time
+          import fast_monitor, upgrade
+
+          async def main():
+              start = time.monotonic()
+              items = await upgrade.scan_catalog(fast_monitor.collect, 100)
+              print(f'V6 tempo total: {time.monotonic()-start:.2f}s')
+              print(f'V6 correspondencias: {len(items)}')
+              print(f'V6 URLs de imagem validas: {sum(bool(upgrade.image_url(i.get("image"))) for i in items)}')
+              print('Sem envio Telegram e sem gravacao de estado.')
+
+          asyncio.run(main())
+          PY
