@@ -1,5 +1,9 @@
 name: CSSDeals Telegram
 on:
+  # Revalida a rotina ao publicar uma correção deste workflow.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/monitor.yml']
   workflow_dispatch:
     inputs:
       mode:
@@ -42,7 +46,10 @@ jobs:
   monitor:
     # Corrente e vigia somente em repositório público (runners padrão gratuitos).
     # Mantém a varredura completa de 3 em 3 horas também no privado.
-    if: github.event_name != 'schedule' || github.event.schedule == '17 */3 * * *' || github.event.repository.private == false
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'schedule' && github.event.schedule == '17 */3 * * *')
+      || (github.event.repository.private == false && vars.DEALS_CHAIN != 'off')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -105,7 +112,8 @@ jobs:
       # > Variables); o vigia também respeita essa variável.
       - name: Chamar próxima consulta
         if: >-
-          always() && inputs.mode != 'chat-id' && inputs.chain != false
+          always() && !cancelled() && inputs.mode != 'chat-id'
+          && (github.event_name != 'workflow_dispatch' || inputs.chain == true)
           && vars.DEALS_CHAIN != 'off' && github.event.repository.private == false
         env:
           GH_TOKEN: ${{ github.token }}
@@ -131,6 +139,19 @@ jobs:
           if [ "$wait" -gt 0 ]; then
             echo "Aguardando ${wait}s para completar o intervalo de ${target}s."
             sleep "$wait"
+          fi
+          # Um único escritor de cache: se outra execução já estiver na fila,
+          # deixe-a continuar. Não substitua uma varredura completa pendente.
+          if ! runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow monitor.yml \
+              --branch "$GITHUB_REF_NAME" --limit 100 --json databaseId,status); then
+            echo "Não foi possível verificar a fila; vigia tentará novamente." >&2
+            exit 1
+          fi
+          pending=$(jq --arg current "$GITHUB_RUN_ID" \
+            '[.[] | select((.databaseId | tostring) != $current) | select(.status != "completed")] | length' <<< "$runs")
+          if [ "$pending" -gt 0 ]; then
+            echo "Outra consulta ativa ou pendente; não iniciar corrente duplicada."
+            exit 0
           fi
           gh workflow run monitor.yml --ref "$GITHUB_REF_NAME" \
             -f mode=monitor -f chain=true \
